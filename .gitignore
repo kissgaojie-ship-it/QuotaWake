@@ -1,0 +1,12 @@
+.build/
+menubar/build/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+*.log
+*.zip
+*.app/
+state*.json
+Recovery/
