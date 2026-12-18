@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import queue
 import tempfile
 import unittest
@@ -83,10 +84,11 @@ class Controls(unittest.TestCase):
         self.rpc.start.side_effect = TimeoutError()
         policy.dispatch(state, self.rpc, TID, self.store.save, self.now)
         restored = app.Store(self.store.root)
-        self.assertEqual(restored.path.stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual(restored.path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(restored.read()["jobs"][TID]["state"], "paused")
-        self.assertNotIn("private-text", restored.path.read_text())
-        self.assertNotIn("offline-account", restored.path.read_text())
+        self.assertNotIn("private-text", restored.path.read_text(encoding="utf-8"))
+        self.assertNotIn("offline-account", restored.path.read_text(encoding="utf-8"))
         self.assertTrue(app.handle("--clear-paused", restored)["enabled"])
         latest = restored.read()
         self.assertEqual(latest["attempts"][TID], [self.now])

@@ -23,7 +23,7 @@ def ts(hms):
 RESET = ts('13:00:00')
 FAILED_AT = ts('09:15:00')
 LATE_CLEAR = ts('13:20:00')
-SKIP = ('cancel', 'workspace_cancel', 'workspace_auth', 'workspace_context')
+SKIP = ('cancel', 'workspace_cancel', 'workspace_auth', 'workspace_context', 'workspace_switch')
 
 
 def fake_server(root, scenario, clock):
@@ -52,12 +52,13 @@ def fake_server(root, scenario, clock):
             continue
         tid = p.get("threadId")
         response = {}
-        with (root / 'calls').open('a') as f:
+        with (root / 'calls').open('a', encoding='utf-8') as f:
             print(json.dumps([clock, m, tid]), file=f)
         if m == 'initialize':
             result = {}
         elif m == 'account/rateLimits/read':
-            result = dict(accountId='offline', ordinaryUsageAllowed=not blocked,
+            identity = 'personal' if scenario == 'workspace_switch' and not before else 'offline'
+            result = dict(accountId=identity, ordinaryUsageAllowed=not blocked,
                           rateLimits=q, rateLimitsByLimitId={"codex": q})
         elif m == 'thread/list':
             rows = [row, dict(row, id=DISTRACTOR)]
@@ -104,9 +105,47 @@ def fake_server(root, scenario, clock):
                 threadId=THREAD, turn=dict(id=NEW,status="completed")))), flush=True)
 
 
+def replay_env(root, case, clock):
+    # Never inherit a real user profile, Codex home, or Python user packages.
+    home = str(root)
+    env = dict(HOME=home, USERPROFILE=home, LOCALAPPDATA=home, APPDATA=home,
+               TEMP=home, TMP=home, TMPDIR=home, CODEX_HOME=str(root / 'nonexistent'),
+               REPLAY_ROOT=home, REPLAY_CASE=case, REPLAY_CLOCK=str(clock),
+               PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONNOUSERSITE='1')
+    if os.name == 'nt':
+        system_root = os.environ['SystemRoot']
+        env.update(SystemRoot=system_root, WINDIR=system_root,
+                   PATH=str(Path(system_root) / 'System32'))
+    else:
+        env['PATH'] = '/usr/bin:/bin'
+    return env
+
+
+def replay_guard(mode, *, windows):
+    # Only a tick may spawn a worker. The synthetic RPC server has no children.
+    flags = {'--tick': ('--server', '--worker'), '--enable': ('--server',),
+             '--worker': ('--server',), '--server': ()}[mode]
+    allowed = [[sys.executable, '-B', str(HERE), flag] for flag in flags]
+    if windows:
+        # Windows audits the final CreateProcess command line, not argv.
+        allowed = [subprocess.list2cmdline(argv) for argv in allowed]
+
+    def guard(event, args):
+        if event.startswith('socket.'):
+            raise AssertionError('offline only')
+        if event == 'subprocess.Popen':
+            executable, argv = args[:2]
+            if argv not in allowed or not (executable == sys.executable or
+                                            (windows and executable is None)):
+                raise AssertionError('unexpected child')
+    return guard
+
+
 def driver(mode):
     root = Path(os.environ['REPLAY_ROOT'])
-    assert root == Path.home() and (root / 'offline').is_file()
+    if root != Path.home() or not (root / 'offline').is_file():
+        raise AssertionError('isolated replay home required')
+    sys.addaudithook(replay_guard(mode, windows=os.name == 'nt'))
     scenario = os.environ['REPLAY_CASE']
     clock = int(os.environ['REPLAY_CLOCK'])
     if mode == '--server':
@@ -114,17 +153,6 @@ def driver(mode):
         return
     sys.path.insert(0, str(SCRIPTS))
     import autoresume as app
-    # Redirect both detached worker and RPC processes to this file. Fail on
-    # any other executable or network connection regardless of local PATH.
-    def guard(event, args):
-        if event.startswith('socket.'):
-            raise AssertionError('offline only')
-        if event == 'subprocess.Popen':
-            argv = args[1]
-            if (argv[:3]!=[sys.executable, '-B', str(HERE)]
-                    or argv[3:] not in (['--server'],['--worker'])):
-                raise AssertionError('unexpected child')
-    sys.addaudithook(guard)
     app.__file__ = str(HERE)
     app.ROOT = root / 'data'
     app.usage.discover_codex_binary = lambda: 'mock-only'
@@ -142,7 +170,7 @@ def driver(mode):
     app.Monitor.request = delayed
     rc = app.main([mode])
     if mode == '--worker':
-        (root / 'worker-tmp').write_text(str(rc))
+        (root / 'worker-tmp').write_text(str(rc), encoding='utf-8')
         (root / 'worker-tmp').replace(root / 'worker-done')
     raise SystemExit(rc)
 
@@ -153,27 +181,26 @@ class ProcessReplay(unittest.TestCase):
             root = Path(name).resolve()
             (root/'offline').touch()
             def step(clock, command='--tick'):
-                env = dict(HOME=str(root), REPLAY_ROOT=str(root), REPLAY_CASE=case,
-                           REPLAY_CLOCK=str(clock), PATH='/usr/bin:/bin', PYTHONIOENCODING='utf-8',
-                           CODEX_HOME=str(root/'nonexistent'), TMPDIR=str(root))
+                env = replay_env(root, case, clock)
                 marker = root/'worker-done'
                 marker.unlink(missing_ok=True)
                 result = subprocess.run([sys.executable,'-B',str(HERE),command],
-                                        capture_output=True,text=True,check=True,timeout=15,env=env)
+                                        capture_output=True, encoding='utf-8', check=True,
+                                        timeout=15, env=env)
                 status = json.loads(result.stdout)
                 if any(x['state']=='queued' for x in status['tasks']):
                     end = time.monotonic()+8
                     while not marker.exists() and time.monotonic()<end:
                         time.sleep(0.02)
-                    self.assertEqual(marker.read_text(), "0")
-                return json.loads((root/'data/state.json').read_text())
+                    self.assertEqual(marker.read_text(encoding='utf-8'), "0")
+                return json.loads((root/'data/state.json').read_text(encoding='utf-8'))
             step(ts('08:00:00'),'--enable')
             step(ts('09:00:00'))
             self.assertTrue(step(ts('09:05:00'))['enabled'])
             pre = step(RESET-180)
             self.assertTrue(pre['enabled'])
-            self.assertNotIn('turn/start',(root/'calls').read_text())
-            self.assertNotIn('thread/resume',(root/'calls').read_text())
+            self.assertNotIn('turn/start',(root/'calls').read_text(encoding='utf-8'))
+            self.assertNotIn('thread/resume',(root/'calls').read_text(encoding='utf-8'))
             if case.startswith('workspace'):
                 self.assertEqual(pre['jobs'].get(THREAD, {}).get('state'), 'waiting')
                 self.assertEqual(pre['jobs'][THREAD]['turn'], FAILED)
@@ -181,8 +208,8 @@ class ProcessReplay(unittest.TestCase):
             if case == 'workspace_late':
                 # A new window is not permission to send: workspace is still blocked.
                 self.assertTrue(state['enabled'])
-                self.assertNotIn('turn/start',(root/'calls').read_text())
-                self.assertNotIn('thread/resume',(root/'calls').read_text())
+                self.assertNotIn('turn/start',(root/'calls').read_text(encoding='utf-8'))
+                self.assertNotIn('thread/resume',(root/'calls').read_text(encoding='utf-8'))
                 state = step(LATE_CLEAR)
             if case in ('normal','weekly','sleep','workspace','workspace_late'):
                 self.assertEqual(state['jobs'][THREAD]['state'], 'continued')
@@ -191,10 +218,16 @@ class ProcessReplay(unittest.TestCase):
                     state = step(state['jobs'][THREAD]['next']+1)
             else:
                 state = step(ts('13:25:00'))
-            calls = [json.loads(line) for line in (root/'calls').read_text().splitlines()]
+            calls = [json.loads(line) for line in (root/'calls').read_text(encoding='utf-8').splitlines()]
             starts = [tid for _,m,tid in calls if m=='turn/start']
             resumes = [tid for _,m,tid in calls if m=='thread/resume']
-            self.assertTrue(state['enabled'])
+            if case == 'workspace_switch':
+                self.assertFalse(state['enabled'])
+                self.assertIsNone(state['account'])
+                self.assertNotIn('schedule', state)
+                self.assertFalse(any(clock >= RESET and m.startswith('thread/') for clock, m, _ in calls))
+            else:
+                self.assertTrue(state['enabled'])
             self.assertFalse(any(m in ('thread/start','thread/fork') for _,m,_ in calls))
             self.assertNotIn(DISTRACTOR,resumes)
             outcome = state['jobs'].get(THREAD,{}).get('state','skipped')
@@ -212,9 +245,27 @@ class ProcessReplay(unittest.TestCase):
                 print(case, 'enabled=',state['enabled'],'resume=',len(resumes),
                       'simulated_start=',len(starts),'result=',outcome,flush=True)
 
+    def test_child_allowlist(self):
+        argv = [sys.executable, '-B', str(HERE), '--worker']
+        for windows in (False, True):
+            command = subprocess.list2cmdline(argv) if windows else argv
+            extra = subprocess.list2cmdline(argv + ['extra']) if windows else argv + ['extra']
+            executable = None if windows else sys.executable
+            guard = replay_guard('--tick', windows=windows)
+            guard('subprocess.Popen', (executable, command))
+            with self.assertRaises(AssertionError):
+                guard('subprocess.Popen', ('other-program', command))
+            with self.assertRaises(AssertionError):
+                guard('subprocess.Popen', (executable, extra))
+            with self.assertRaises(AssertionError):
+                replay_guard('--server', windows=windows)('subprocess.Popen', (executable, command))
+            with self.assertRaises(AssertionError):
+                guard('socket.connect', ())
+
     def test_scenarios(self):
         for case in ('workspace', 'workspace_late', 'workspace_cancel', 'workspace_auth',
-                     'workspace_context', 'normal', 'weekly', 'sleep', 'cancel', 'busy', 'lost'):
+                     'workspace_context', 'workspace_switch', 'normal', 'weekly', 'sleep',
+                     'cancel', 'busy', 'lost'):
             with self.subTest(case=case):
                 self.replay(case)
 

@@ -66,7 +66,41 @@ def clamp_percent(value: Any) -> float | None:
     return max(0.0, min(100.0, number))
 
 
+def configure_stdio():
+    # Windows PowerShell may redirect stdout to a pipe with a legacy code page.
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def windows_binary(explicit, search_path):
+    """Use an absolute native executable; never pass a script to a shell."""
+    if explicit:
+        candidates = [Path(explicit).expanduser()]
+    else:
+        # Avoid implicit current-directory search and relative PATH entries.
+        folders = [Path(s.strip('"')) for s in search_path.split(";") if s]
+        candidates = [folder / "codex.exe" for folder in folders if folder.is_absolute()]
+    for path in candidates:
+        if path.is_absolute() and path.suffix.lower() == ".exe" and path.is_file():
+            return str(path)
+    raise UsageReadError("未找到原生 codex.exe，请设置 CODEX_USAGE_CODEX_BINARY 为可信 .exe 的绝对路径")
+
+
+def process_options(*, worker=False):
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NO_WINDOW
+        if worker:
+            flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+        return {"creationflags": flags}
+    return {"start_new_session": True} if worker else {}
+
+
 def discover_codex_binary(explicit: str | None = None) -> str:
+    if sys.platform == "win32":
+        return windows_binary(explicit or os.environ.get("CODEX_USAGE_CODEX_BINARY"),
+                              os.environ.get("PATH", ""))
     candidates: list[str] = []
     if explicit:
         candidates.append(explicit)
@@ -123,6 +157,7 @@ class CodexRPCClient:
                 errors="replace",
                 bufsize=1,
                 cwd=tempfile.gettempdir(),
+                **process_options(),
             )
         except OSError as exc:
             raise UsageReadError(f"启动 Codex app-server 失败：{exc}") from exc
@@ -612,4 +647,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    configure_stdio()
     raise SystemExit(main())

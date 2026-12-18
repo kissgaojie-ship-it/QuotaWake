@@ -1,5 +1,8 @@
 # QuotaWake
 
+> **Windows 开发分支** · [Windows Codex 交接与验收](windows/HANDOFF.md) · [只读预览](windows/preview.py)
+> 已有 Python 后端兼容改动和只读窗口。原生 Windows 验收、托盘、自动调度与打包尚未完成。以下为 macOS 版本说明。
+
 **额度恢复，原会话接着跑。** 在 Mac 菜单栏查看 Codex 的 5 小时和每周额度，按服务器给出的重置时间复查。自动续跑默认关闭。
 
 A macOS menu bar companion for Codex. It watches real quota windows and can resume the **same** interrupted thread once ordinary usage is available again. Opt-in, local state, no keystroke automation. [English guide](README.en.md)

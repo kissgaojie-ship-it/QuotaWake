@@ -68,7 +68,7 @@ class WorkspaceCredits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = app.Store(Path(tmp)/"monitor")
             store.save(self.s)
-            text = store.path.read_text()
+            text = store.path.read_text(encoding="utf-8")
             self.assertNotIn(CREDIT_ERROR, text)
             self.assertNotIn("offline-account", text)
             self.s = store.read()

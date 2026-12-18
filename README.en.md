@@ -1,5 +1,7 @@
 # QuotaWake
 
+> **Windows development branch:** [handoff checklist (Chinese)](windows/HANDOFF.md) · [read-only preview](windows/preview.py). Native Windows validation, tray integration, scheduling and packaging are pending. The following instructions target macOS.
+
 [中文说明](README.md) · [MIT](LICENSE) · macOS 13+ on Apple Silicon
 
 See the remaining five-hour and weekly Codex allowances in your menu bar. Optionally, let QuotaWake send one fixed message, **“继续”** (“continue”), to the same desktop thread after a confirmed quota interruption. It does not reset quotas or buy credits.

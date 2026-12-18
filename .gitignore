@@ -10,3 +10,10 @@ __pycache__/
 *.app/
 state*.json
 Recovery/
+.venv/
+windows/build/
+windows/dist/
+*.exe
+*.pdb
+*.msi
+*.lock.tmp

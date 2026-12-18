@@ -2,7 +2,7 @@
 """Companion to codex_usage.py. No external dependencies. No default write operation."""
 from __future__ import annotations
 
-import fcntl
+import errno
 import json
 import os
 import queue
@@ -16,7 +16,17 @@ from pathlib import Path
 import codex_usage as usage
 import recovery as policy
 
-ROOT = Path.home() / "Library/Application Support/QuotaWake/Recovery"
+
+def recovery_root():
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        if not local.is_absolute():
+            raise RuntimeError("需要当前 Windows 用户的 LOCALAPPDATA 绝对路径")
+        return local / "QuotaWake" / "Recovery"
+    return Path.home() / "Library/Application Support/QuotaWake/Recovery"
+
+
+ROOT = recovery_root()
 READ = frozenset(("initialize", "initialized", "thread/list", "thread/read", "thread/turns/list",
                   "account/rateLimits/read", "thread/queue/list"))
 WRITE = frozenset(("thread/resume", "turn/start"))
@@ -26,16 +36,66 @@ class Stale(Exception):
     pass
 
 
+@contextmanager
+def file_lock(stream, *, wait, shared=False):
+    # Lock the same byte, including on empty files. A doctor never writes
+    # padding or creates a lock file. Windows may serialize two doctors.
+    if sys.platform != "win32":
+        import fcntl
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(stream, mode | (0 if wait else fcntl.LOCK_NB))
+        try:
+            yield
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+        return
+
+    import msvcrt
+    stream.seek(0)
+    mode = msvcrt.LK_NBRLCK if shared else msvcrt.LK_NBLCK
+    # Never silently continue without a lock. Bound the wait for a wedged writer.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            msvcrt.locking(stream.fileno(), mode, 1)
+            break
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and getattr(exc, "winerror", None) != 33:
+                raise
+            if not wait or time.monotonic() >= deadline:
+                raise BlockingIOError(errno.EAGAIN, "状态锁正忙") from exc
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def replace_state(temp, target):
+    # A short-lived Windows reader may not share delete access. Retry only
+    # replacement of the same closed temp file, never the operation it records.
+    for delay in (0.02, 0.04, 0.08, 0.16, None):
+        try:
+            os.replace(temp, target)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+
+
 class Store:
     def __init__(self, root):
         self.root = root
         self.path = root / "state.json"
 
     def read(self):
-        if not self.path.exists():
+        try:
+            with self.path.open(encoding="utf-8") as f:
+                s = json.load(f)
+        except FileNotFoundError:
             return policy.fresh()
-        with self.path.open(encoding="utf-8") as f:
-            s = json.load(f)
         if (s["version"] != 1 or type(s["enabled"]) is not bool
                 or not set(policy.fresh()).issubset(s)):
             raise ValueError("state")
@@ -44,9 +104,9 @@ class Store:
     @contextmanager
     def lock(self, name="control", wait=True):
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (self.root / (name + ".lock")).open("a") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-            yield
+        with (self.root / (name + ".lock")).open("a+b") as stream:
+            with file_lock(stream, wait=wait):
+                yield
 
     def validate(self, state):
         if self.read()["serial"] != state["serial"]:
@@ -55,15 +115,19 @@ class Store:
     def save(self, state):
         with self.lock():
             self.validate(state)
-            state["serial"] += 1
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.root, delete=False) as f:
-                try:
-                    json.dump(state, f, ensure_ascii=False, allow_nan=False)
+            next_state = dict(state, serial=state["serial"] + 1)
+            temp = None
+            try:
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.root, delete=False) as f:
+                    temp = Path(f.name)
+                    json.dump(next_state, f, ensure_ascii=False, allow_nan=False)
                     f.flush()
                     os.fsync(f.fileno())
-                    os.replace(f.name, self.path)
-                finally:
-                    Path(f.name).unlink(missing_ok=True)
+                replace_state(temp, self.path)
+                state["serial"] = next_state["serial"]
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
 
 
 class Monitor(usage.CodexRPCClient):
@@ -217,7 +281,10 @@ def doctor(store):
             target = os.getenv("CODEX_THREAD_ID")
             policy.check(target is None or policy.identifier(target), "当前会话 ID 格式不可确认")
             tid = next(policy.threads(rpc, tid=target, sample=True), None)
-            policy.check(tid and (not target or target == tid), "未找到可核验的本机桌面会话")
+            if target:
+                policy.check(tid == target, "当前会话不在本账号的可核验范围，请检查个人/工作区选择及会话来源；不会改查其他会话")
+            else:
+                policy.check(tid, "未找到可核验的本机桌面会话")
             row = rpc.request("thread/read", dict(threadId=tid, includeTurns=False))["thread"]
             policy.check(policy.desktop(row, tid), "会话 ID 或来源不符")
             turn, rev = policy.last(rpc, tid)
@@ -350,7 +417,7 @@ def handle(command, store):
             try:
                 subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--worker"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True, close_fds=True)
+                                 close_fds=True, **usage.process_options(worker=True))
             except OSError:
                 tid = min((k for k, j in s["jobs"].items() if j["state"] == "queued"),
                           key=lambda k: s["jobs"][k]["next"])
@@ -365,14 +432,15 @@ def handle(command, store):
 
 
 def main(argv):
-    os.umask(0o077)
+    if sys.platform != "win32":
+        os.umask(0o077)
     store = Store(ROOT)
     if argv == ["--doctor"]:
         # Never create a directory or lock file just for a diagnostic.
         try:
             with (store.root / "scan.lock").open("rb") as f:
-                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                return doctor(store)
+                with file_lock(f, wait=False, shared=True):
+                    return doctor(store)
         except FileNotFoundError:
             return doctor(store)
         except OSError:
@@ -413,4 +481,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    usage.configure_stdio()
     sys.exit(main(sys.argv[1:]))
